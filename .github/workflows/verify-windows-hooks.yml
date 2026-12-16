@@ -68,6 +68,8 @@ jobs:
             exit 1
           }
           Write-Host 'OK: the shell form fails to parse in Windows PowerShell, as expected.'
+          # The child's failure is the expected result; don't let its exit code end the step.
+          exit 0
 
       # The exec form launches the exe with no shell: the event name is an
       # argument and the hook JSON comes in on stdin. Nobody is listening on
