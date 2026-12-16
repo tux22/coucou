@@ -54,7 +54,12 @@ jobs:
           $exe = (Resolve-Path 'main/windows/target/release/coucou-hook.exe').Path -replace '\\', '/'
           $command = '"' + $exe + '" Stop'
           Write-Host "Shell form command: $command"
-          $output = (powershell -NoProfile -Command $command 2>&1 | Out-String)
+          # -EncodedCommand hands PowerShell the exact text, quotes included, the way
+          # a parent that quotes its arguments properly (Claude Code runs on Node)
+          # does. Passing it as a plain argument would let PowerShell 5.1 strip the
+          # inner quotes on the way to the child, and the child would run fine.
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+          $output = (powershell -NoProfile -EncodedCommand $encoded 2>&1 | Out-String)
           Write-Host "powershell exit code: $LASTEXITCODE"
           Write-Host "powershell output:"
           Write-Host $output
