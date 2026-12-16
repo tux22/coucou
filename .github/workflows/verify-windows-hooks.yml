@@ -1,0 +1,166 @@
+name: Verify Windows hooks
+
+# Checks, on a real Windows runner, the two claims behind the Windows hook
+# fixes: that the shell form of a hook breaks in Windows PowerShell while the
+# exec form runs, and that coucou-hook.exe no longer imports the Visual C++
+# runtime DLL. Nothing is packed and nothing is published.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [verify/windows-hooks]
+
+permissions:
+  contents: read
+
+jobs:
+  exec-form:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/windows-hooks-exec-form
+          path: exec-form
+          persist-credentials: false
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            main/windows/target
+          key: verify-windows-hooks-cargo-${{ hashFiles('main/windows/Cargo.lock') }}
+          restore-keys: verify-windows-hooks-cargo-
+
+      - name: Build the relay from main
+        working-directory: main/windows
+        run: cargo build --release -p coucou-hook
+
+      # The shell form is the string main writes today: the quoted path in
+      # forward slashes, then the event name. Without Git Bash, Claude Code
+      # runs it in PowerShell, which must fail to parse it.
+      - name: Shell form fails in Windows PowerShell
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = (Resolve-Path 'main/windows/target/release/coucou-hook.exe').Path -replace '\\', '/'
+          $command = '"' + $exe + '" Stop'
+          Write-Host "Shell form command: $command"
+          $output = (powershell -NoProfile -Command $command 2>&1 | Out-String)
+          Write-Host "powershell exit code: $LASTEXITCODE"
+          Write-Host "powershell output:"
+          Write-Host $output
+          if ($output -notmatch 'ParserError|Unexpected token') {
+            Write-Host "::error::The shell form did not fail with a ParserError or 'Unexpected token'."
+            exit 1
+          }
+          Write-Host 'OK: the shell form fails to parse in Windows PowerShell, as expected.'
+
+      # The exec form launches the exe with no shell: the event name is an
+      # argument and the hook JSON comes in on stdin. Nobody is listening on
+      # the pipe, so the relay must exit right away.
+      - name: Exec form runs the relay with no shell
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'main/windows/target/release/coucou-hook.exe').Path
+          $stdin = Join-Path $env:RUNNER_TEMP 'hook-stdin.json'
+          Set-Content -Path $stdin -Value '{"hook_event_name":"Stop","session_id":"verify"}' -Encoding Ascii
+          $process = Start-Process -FilePath $exe -ArgumentList 'Stop' -RedirectStandardInput $stdin -NoNewWindow -PassThru
+          # Reading the handle keeps the exit code available after the process ends.
+          $null = $process.Handle
+          if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            Write-Host "::error::coucou-hook.exe did not exit within 15 seconds."
+            exit 1
+          }
+          Write-Host "coucou-hook.exe exit code: $($process.ExitCode)"
+          if ($process.ExitCode -ne 0) {
+            throw "FAIL: coucou-hook.exe exited with $($process.ExitCode); the relay always exits 0."
+          }
+          Write-Host 'OK: the relay started without a shell and exited on its own.'
+
+      - name: Build the relay on the exec form branch
+        working-directory: exec-form/windows
+        run: cargo build --release -p coucou-hook
+
+      - name: Hooks tests on the exec form branch
+        working-directory: exec-form/windows
+        run: "cargo test --locked -p coucou hooks::"
+
+  static-crt:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: main
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/windows-hook-static-crt
+          path: static-crt
+          persist-credentials: false
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            main/windows/target
+            static-crt/windows/target
+          key: verify-windows-hooks-crt-cargo-${{ hashFiles('main/windows/Cargo.lock') }}
+          restore-keys: verify-windows-hooks-crt-cargo-
+
+      - name: Build the relay from main
+        working-directory: main/windows
+        run: cargo build --release -p coucou-hook
+
+      - name: Build the relay on the static runtime branch
+        working-directory: static-crt/windows
+        run: cargo build --release -p coucou-hook
+
+      - name: Imports of the relay
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -find '**\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) {
+            Write-Host "::error::vswhere did not find dumpbin.exe."
+            exit 1
+          }
+          Write-Host "dumpbin: $dumpbin"
+
+          $before = (& $dumpbin /dependents 'main/windows/target/release/coucou-hook.exe' | Out-String)
+          if ($LASTEXITCODE -ne 0) { Write-Host $before; throw "FAIL: dumpbin could not read main's coucou-hook.exe (exit $LASTEXITCODE)." }
+          $after = (& $dumpbin /dependents 'static-crt/windows/target/release/coucou-hook.exe' | Out-String)
+          if ($LASTEXITCODE -ne 0) { Write-Host $after; throw "FAIL: dumpbin could not read the static runtime branch's coucou-hook.exe (exit $LASTEXITCODE)." }
+          if ($after -notmatch '(?i)KERNEL32\.dll') { Write-Host $after; throw "FAIL: no import list in dumpbin's output for the static runtime branch." }
+          Write-Host '--- main ---'
+          Write-Host $before
+          Write-Host '--- static runtime branch ---'
+          Write-Host $after
+
+          $failed = $false
+          if ($before -notmatch '(?i)VCRUNTIME140\.dll') {
+            Write-Host "::error::main was expected to import VCRUNTIME140.dll and does not."
+            $failed = $true
+          }
+          if ($after -match '(?i)VCRUNTIME140\.dll') {
+            Write-Host "::error::The static runtime branch still imports VCRUNTIME140.dll."
+            $failed = $true
+          }
+          if ($failed) { exit 1 }
+          Write-Host 'OK: main imports VCRUNTIME140.dll and the branch does not.'
